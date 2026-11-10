@@ -802,42 +802,40 @@ public final class Cache {
 	@SuppressWarnings("unchecked")
 	static final void filterData(final String sKey, final Object o, final String sLargestPart,
 			final boolean bFilterByTime, final Pattern p, final monPredicate pred, final DataSplitter ds) {
-		if (o == null) {
+		if (o == null || sKey == null) {
 			return;
 		}
 
-		if ((sLargestPart.length() <= 1) || (sKey.indexOf(sLargestPart) >= 0)) { // try to avoid regexp matching
-			final Matcher m = p.matcher(sKey);
+		final Matcher m = p.matcher(sKey);
 
-			if (m.matches()) {
-				List<TimestampedResult> v = null;
+		if (m.matches()) {
+			List<TimestampedResult> v = null;
 
-				if (bFilterByTime) {
-					final ArrayList<TimestampedResult> filtered = filterByTime(o, pred);
+			if (bFilterByTime) {
+				final ArrayList<TimestampedResult> filtered = filterByTime(o, pred);
 
-					v = filtered;
+				v = filtered;
+			}
+			else {
+				if (o instanceof Collection<?>) {
+					final Collection<?> collection = (Collection<?>) o;
+
+					if (collection.size() > 0) {
+						if (collection instanceof List<?>) {
+							v = (List<TimestampedResult>) collection;
+						}
+						else
+							v = new ArrayList<TimestampedResult>((Collection<TimestampedResult>) collection);
+					}
 				}
 				else {
-					if (o instanceof Collection<?>) {
-						final Collection<?> collection = (Collection<?>) o;
-
-						if (collection.size() > 0) {
-							if (collection instanceof List<?>) {
-								v = (List<TimestampedResult>) collection;
-							}
-							else
-								v = new ArrayList<TimestampedResult>((Collection<TimestampedResult>) collection);
-						}
-					}
-					else {
-						v = new ArrayList<TimestampedResult>(1);
-						v.add((TimestampedResult) o);
-					}
+					v = new ArrayList<TimestampedResult>(1);
+					v.add((TimestampedResult) o);
 				}
+			}
 
-				if (v != null && v.size() > 0) {
-					ds.addSingleSeries(sKey, v, -1);
-				}
+			if (v != null && v.size() > 0) {
+				ds.addSingleSeries(sKey, v, -1);
 			}
 		}
 	}
@@ -898,7 +896,7 @@ public final class Cache {
 			this.work = rWork;
 			this.resultsQueue = lbqResultsQueue;
 		}
-		
+
 		@Override
 		public String toString() {
 			return work.toString();
@@ -1015,44 +1013,86 @@ public final class Cache {
 		final String[] parts = sID.split("\\.(\\+|\\*)");
 
 		for (final String part : parts) {
-			if (part.length() > sLargestPart.length()) {
+			if (part.length() > sLargestPart.length())
 				sLargestPart = part;
-			}
 		}
 
 		if ((hm.size() < 200) || (workerThreads == null)) {
-			// System.err.println("Working singlethreaded");
+			if (logger.isLoggable(Level.FINE))
+				logger.log(Level.FINE, "Cache: working singlethreaded for " + hm.size() + " entries in the hashmap");
 
 			final Iterator<?> it = hm.entrySet().iterator();
 
 			while (it.hasNext()) {
 				final Map.Entry<String, ?> entry = (Map.Entry<String, ?>) it.next();
 
-				filterData(entry.getKey(), entry.getValue(), sLargestPart, bFilterByTime, p, pred, ds);
+				final String sKey = entry.getKey();
+
+				if (sKey == null)
+					continue;
+
+				if ((sLargestPart.length() <= 1) || (sKey.indexOf(sLargestPart) >= 0))
+					filterData(sKey, entry.getValue(), sLargestPart, bFilterByTime, p, pred, ds);
 			}
 
 			return;
 		}
 
 		// it's worth doing it on threads
-		final ArrayList<String> keys = new ArrayList<String>(hm.size());
-		final ArrayList<Object> values = new ArrayList<Object>(hm.size());
+		final int estimatedSize = 1 + hm.size() / (sLargestPart.length() * sLargestPart.length() + 1);
+
+		if (logger.isLoggable(Level.FINE))
+			logger.log(Level.FINE, "Cache: the largest static part of the predicate `" + sID + "` is `" + sLargestPart + "` which led to an estimated array size of " + estimatedSize);
+
+		ArrayList<String> keys = null;
+		ArrayList<Object> values = null;
 
 		final Iterator<?> it = hm.entrySet().iterator();
 
 		while (it.hasNext()) {
 			final Map.Entry<String, ?> entry = (Map.Entry<String, ?>) it.next();
-			keys.add(entry.getKey());
-			values.add(entry.getValue());
+
+			final String sKey = entry.getKey();
+
+			if (sKey == null)
+				continue;
+
+			if ((sLargestPart.length() <= 1) || (sKey.indexOf(sLargestPart) >= 0)) {
+				if (keys == null) {
+					keys = new ArrayList<>(estimatedSize);
+					values = new ArrayList<>(estimatedSize);
+				}
+
+				keys.add(sKey);
+				values.add(entry.getValue());
+			}
+		}
+
+		if (keys == null || values == null) {
+			if (logger.isLoggable(Level.FINE))
+				logger.log(Level.FINE, "Cache: nothing matched, returning quickly");
+
+			return;
+		}
+
+		if (keys.size() < workerThreads.size()) {
+			if (logger.isLoggable(Level.FINE))
+				logger.log(Level.FINE, "Cache: after filtering " + keys.size() + " entries were retained, running in the caller thread");
+
+			for (int i = 0; i < keys.size(); i++)
+				filterData(keys.get(i), values.get(i), sLargestPart, bFilterByTime, p, pred, ds);
+
+			return;
 		}
 
 		final int iChunks = workerThreads.size();
 
 		final int iChunkSize = (keys.size() / iChunks) + 1;
 
-		// System.err.println("Parallel "+iChunks+" chunks ("+iChunkSize+" elements each) on "+iCPUs+" cpus");
+		if (logger.isLoggable(Level.FINE))
+			logger.log(Level.FINE, "Cache: parallel " + iChunks + " chunks (" + iChunkSize + " elements each) to process a total of " + keys.size() + " entries");
 
-		final LinkedBlockingQueue<Runnable> results = new LinkedBlockingQueue<Runnable>();
+		final LinkedBlockingQueue<Runnable> results = new LinkedBlockingQueue<>();
 
 		for (int i = 0; i < iChunks; i++) {
 			final FilterResult fr = new FilterResult(keys, values, i * iChunkSize, iChunkSize, sLargestPart,
